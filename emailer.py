@@ -7,6 +7,8 @@ import os
 import re
 import smtplib
 import time
+from email.mime.image import MIMEImage
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
 log = logging.getLogger("emailer")
@@ -94,9 +96,20 @@ def wait_for_code(baseline_ids, timeout=180, poll_interval=5):
     return None
 
 
-def send_result(subject, body):
-    """Email the runtime result to the user via SMTP (STARTTLS)."""
-    msg = MIMEText(body, "plain", "utf-8")
+def send_result(subject, body, attachment=None):
+    """Email the runtime result to the user via SMTP (STARTTLS).
+
+    `attachment` is an optional path to a PNG screenshot. Returns True if
+    the email was sent.
+    """
+    msg = MIMEMultipart()
+    msg.attach(MIMEText(body, "plain", "utf-8"))
+    if attachment and os.path.exists(attachment):
+        with open(attachment, "rb") as f:
+            img = MIMEImage(f.read(), "png")
+        img.add_header("Content-Disposition", "attachment",
+                       filename="charger-page.png")
+        msg.attach(img)
     msg["Subject"] = subject
     msg["From"] = EMAIL_ADDR
     msg["To"] = EMAIL_ADDR
@@ -106,5 +119,7 @@ def send_result(subject, body):
             s.login(EMAIL_USER, EMAIL_PASS)
             s.sendmail(EMAIL_ADDR, [EMAIL_ADDR], msg.as_string())
         log.info("Result email sent: %s", subject)
+        return True
     except Exception:
         log.exception("Failed to send result email")
+        return False

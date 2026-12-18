@@ -8,12 +8,26 @@ secret it:
 2. Logs in with the passwordless email flow — enters the login email, polls
    the inbox over IMAP for the one-time verification code (5–6 digits, parsed
    from the email body regardless of wording), and submits it
-3. Clicks **Start session** and waits for the session to begin (the site
-   gives ~90 s to plug in; the session URL gains `?sessionId=...` once active).
-   The parsed verification email is deleted from the inbox afterwards so
-   code emails don't accumulate.
-4. Emails the outcome (success, already charging, already complete, or
-   failure with page content and traceback) to the user via SMTP
+3. Clicks **Start session** and waits until the charger reports the session
+   as charging (the site gives ~90 s to plug in). The parsed verification
+   email is deleted from the inbox afterwards so code emails don't accumulate.
+4. Emails a short plain-language result (charging started, already charging,
+   already complete, or what went wrong and what to do about it) via SMTP.
+   Failure emails include a screenshot of the charger page instead of raw
+   page text or Python tracebacks; technical details stay in the server log.
+
+Transient failures (login hiccups, the site's "Unable to start session",
+an unrecognised page) are retried once automatically with a fresh login.
+
+## Fewer repeat emails
+
+- If a session **started successfully within the last 6 hours**, later
+  failures are not emailed (the car is most likely charging or charged).
+- The **same result** (e.g. the same failure reason) is emailed at most once
+  per hour.
+
+Both windows are configurable, and the bookkeeping is kept in
+`notify_state.json` next to the browser state, so it survives restarts.
 
 ## Login session reuse
 
@@ -45,8 +59,12 @@ valid indefinitely with regular use.
 - **Session already active** (Stop button present) → reports it, starts nothing
 - **"Time to move your vehicle"** → charging already completed; reports it,
   starts nothing
-- **Vehicle not plugged in** → the plug-in countdown expires and a failure
-  email is sent
+- **Start already pending** (plug-in countdown showing) → waits for it
+- **Leftover "Session complete" / "Session timed out" screens** → cleared
+  before starting
+- **Vehicle not plugged in** → "Session timed out" is detected and reported
+- **Out of service, no access, payment problems, charger in use** → reported
+  with a plain explanation
 
 ## Configuration
 
@@ -64,6 +82,10 @@ All settings come from `.env` (see the file in this repo):
 - `TIMEZONE` (used for timestamps in result emails)
 - `BROWSER_STATE_PATH` (optional, default `/data/browser_state.json`) — where
   the reusable login session is stored
+- `EMAIL_SUPPRESS_AFTER_SUCCESS_HOURS` (optional, default 6) — don't email
+  failures this soon after a successful start
+- `EMAIL_REPEAT_MINUTES` (optional, default 60) — minimum gap between
+  identical emails
 
 ## Deploy (VPS)
 
