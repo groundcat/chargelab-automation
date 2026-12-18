@@ -38,12 +38,15 @@ MAX_ATTEMPTS = 2
 # The site gives 90 s to plug in; allow extra time for the charger to report.
 SESSION_START_TIMEOUT = 180
 # How long to wait for an old, non-charging session to close after stopping.
-OLD_SESSION_CLOSE_TIMEOUT = 90
+OLD_SESSION_CLOSE_TIMEOUT = 20
 
 # Error codes used by the ChargeID web app.
 ERR_SESSION_PENDING = "ERR-CS-0008"
 ERR_PAYMENT = "ERR-BP-0022"
 FAILED_NO_VEHICLE = "FAILED_TO_RECEIVE_START_TRANSACTION_REQUEST"
+
+# Charger support number, filled from the charger's ChargeID listing.
+SUPPORT_PHONE = ""
 
 # Headless Chromium advertises itself as "HeadlessChrome/...", which sites
 # can flag as a bot. Present a regular Chrome UA instead.
@@ -75,6 +78,9 @@ class ChargeError(Exception):
         self.key = key or reason
         self.screenshot = None
         self.attempts = 1
+        # True when ChargeID shows the car is verifiably not charging, so
+        # the failure must be emailed even shortly after a successful start.
+        self.car_not_charging = False
 
 
 class ApiError(Exception):
@@ -298,13 +304,21 @@ def _start_refused(err, old_session):
             "Check the payment method in the ChargeID account.",
             key="payment_failed")
     if old_session:
-        return ChargeError(
-            "ChargeID refused to start a new session because the previous "
-            f"one (started {_clock(old_session.get('createTime'))}) is still "
-            "open on the charger, even though it is no longer charging."
-            + said,
-            "Unplug the connector and plug it back in, then trigger again.",
+        e = ChargeError(
+            "ChargeID refused to start a new session: the charger is still "
+            "held by the previous session (started "
+            f"{_clock(old_session.get('createTime'))}, "
+            f"{_energy(old_session):.2f} kWh recorded), which is no longer "
+            "charging. The automation asked ChargeID to end that session, "
+            "but ChargeID did not release the charger." + said,
+            "Unplug the connector from the car and plug it back in — that "
+            "ends the stuck session on the charger itself — then trigger "
+            "again. If it still fails, call charger support"
+            + (f" at {SUPPORT_PHONE}" if SUPPORT_PHONE else "")
+            + " and ask them to reset the charger.",
             key=f"start_refused_old_session:{err.code}")
+        e.car_not_charging = True
+        return e
     return ChargeError(
         "ChargeID refused to start a session." + said,
         "Try again in a few minutes.",
@@ -314,12 +328,11 @@ def _start_refused(err, old_session):
 def _close_old_session(api, session):
     """Stop a session that is no longer charging so a new one can start."""
     sid = session["sessionId"]
-    if not session.get("stopInitiated"):
-        log.info("Stopping non-charging session %s", sid)
-        try:
-            api.stop(sid)
-        except ApiError as err:
-            log.warning("Stopping old session failed: %s", err)
+    log.info("Stopping non-charging session %s", sid)
+    try:
+        api.stop(sid)
+    except ApiError as err:
+        log.warning("ChargeID could not stop old session: %s", err)
     deadline = time.time() + OLD_SESSION_CLOSE_TIMEOUT
     while time.time() < deadline:
         try:
@@ -412,6 +425,8 @@ def _run(page, context):
             "Nothing can be started until the site host fixes it.",
             key="out_of_service")
 
+    global SUPPORT_PHONE
+    SUPPORT_PHONE = charger.get("contactInfo") or SUPPORT_PHONE
     charger_id = charger["chargerId"]
     sessions = api.open_sessions()
     here = [s for s in sessions if s.get("chargerId") == charger_id]

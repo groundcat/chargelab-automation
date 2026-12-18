@@ -79,7 +79,7 @@ def _fmt(ts):
     return datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H:%M %Z")
 
 
-def _should_email(state, key, is_failure, session_id):
+def _should_email(state, key, is_failure, session_id, urgent=False):
     """Decide whether this outcome is worth an email; returns (bool, why)."""
     now = time.time()
     if session_id:
@@ -89,7 +89,10 @@ def _should_email(state, key, is_failure, session_id):
             return False, "this charging session was already reported"
         return True, ""
     last_success = state.get("last_success", 0)
-    if is_failure and now - last_success < SUPPRESS_AFTER_SUCCESS_HOURS * 3600:
+    # The post-success quiet period only hides failures that could be
+    # harmless; it never hides a confirmed "car is not charging".
+    if (is_failure and not urgent
+            and now - last_success < SUPPRESS_AFTER_SUCCESS_HOURS * 3600):
         return False, (f"a session already started successfully at "
                        f"{_fmt(last_success)}")
     if (state.get("last_email_key") == key
@@ -100,10 +103,10 @@ def _should_email(state, key, is_failure, session_id):
 
 
 def _notify(key, subject, body, is_failure=False, attachment=None,
-            session_id=None):
+            session_id=None, urgent=False):
     with _notify_lock:
         state = _load_notify_state()
-        send, why = _should_email(state, key, is_failure, session_id)
+        send, why = _should_email(state, key, is_failure, session_id, urgent)
         if not send:
             log.info("Email suppressed (%s): %s", why, subject)
             return
@@ -175,7 +178,8 @@ def _run_flow():
         _notify(f"failed:{err.key}",
                 "[ChargeID] Could not start charging",
                 "\n".join(lines), is_failure=True,
-                attachment=err.screenshot)
+                attachment=err.screenshot,
+                urgent=getattr(err, "car_not_charging", False))
     finally:
         _run_lock.release()
 
