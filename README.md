@@ -1,30 +1,40 @@
 # ChargeID Charging Webhook
 
 A webhook service that starts an EV charging session on a ChargeID (EVStart)
-charger using a headless Chrome browser. On a GET request with the correct
-secret it:
+charger. On a GET request with the correct secret it:
 
 1. Opens `CHARGEID_BASE_URL/CHARGEID_CHARGER_ID` (e.g. `https://charge.id/<charger-id>`)
-2. Logs in with the passwordless email flow — enters the login email, polls
-   the inbox over IMAP for the one-time verification code (5–6 digits, parsed
-   from the email body regardless of wording), and submits it
-3. Clicks **Start session** and waits until the charger reports the session
-   as charging (the site gives ~90 s to plug in). The parsed verification
-   email is deleted from the inbox afterwards so code emails don't accumulate.
-4. Emails a short plain-language result (charging started, already charging,
-   already complete, or what went wrong and what to do about it) via SMTP.
-   Failure emails include a screenshot of the charger page instead of raw
-   page text or Python tracebacks; technical details stay in the server log.
+   in a headless Chrome browser
+2. Logs in if needed with the passwordless email flow — enters the login
+   email, polls the inbox over IMAP for the one-time verification code (5–6
+   digits, parsed from the email body regardless of wording), and submits it.
+   The code email is deleted afterwards so they don't accumulate.
+3. Reads the charger and the account's open sessions from the same ChargeID
+   API the web app uses, and **starts a session whenever one is not actually
+   charging** (see below). It then waits until ChargeID confirms the session
+   is charging (the charger gives ~90 s to detect the vehicle).
+4. Emails a short plain-language result via SMTP: session started, session
+   already running, or what went wrong and what to do about it. Failure
+   emails include a screenshot of the charger page instead of raw page text
+   or Python tracebacks; technical details stay in the server log.
 
-Transient failures (login hiccups, the site's "Unable to start session",
-an unrecognised page) are retried once automatically with a fresh login.
+The emails only report what ChargeID itself says. The service has no access
+to the vehicle, so it never claims anything about the battery (e.g. "fully
+charged").
+
+Transient failures (login hiccups, ChargeID server errors) are retried once
+automatically with a fresh login.
 
 ## Fewer repeat emails
 
+Phone automations (e.g. an iOS Shortcut on joining Wi-Fi or arriving at a
+location) can fire repeatedly. To avoid spam without hiding anything new:
+
+- **Each charging session is reported once.** Re-triggering while the same
+  session is still charging sends no further email; a new session always does.
 - If a session **started successfully within the last 6 hours**, later
-  failures are not emailed (the car is most likely charging or charged).
-- The **same result** (e.g. the same failure reason) is emailed at most once
-  per hour.
+  failures are not emailed.
+- The **same failure** (same reason) is emailed at most once per hour.
 
 Both windows are configurable, and the bookkeeping is kept in
 `notify_state.json` next to the browser state, so it survives restarts.
@@ -35,7 +45,7 @@ The email-code login is only performed when necessary. After each run the
 browser's login state (AWS Cognito tokens in cookies/localStorage) is saved
 to `BROWSER_STATE_PATH` (default `/data/browser_state.json`, kept on a Docker
 volume so it survives container restarts). Every run loads that state first
-and checks whether the site still shows a **Log in** button:
+and checks whether the site still asks to log in:
 
 - **Still logged in** → the whole email round-trip is skipped and the flow
   takes only a few seconds.
@@ -55,16 +65,16 @@ valid indefinitely with regular use.
 
 ## Charger states handled
 
-- **Available** → starts a session, waits for it to become active
-- **Session already active** (Stop button present) → reports it, starts nothing
-- **"Time to move your vehicle"** → charging already completed; reports it,
-  starts nothing
-- **Start already pending** (plug-in countdown showing) → waits for it
-- **Leftover "Session complete" / "Session timed out" screens** → cleared
-  before starting
-- **Vehicle not plugged in** → "Session timed out" is detected and reported
-- **Out of service, no access, payment problems, charger in use** → reported
-  with a plain explanation
+- **Available** → starts a session and waits for ChargeID to confirm it
+- **Session actively charging on this charger** → reports it (once), starts
+  nothing
+- **Session open but no longer charging** (the web app's "Time to move your
+  vehicle" screen, e.g. after an interruption) → stops that stale session and
+  starts a new one. If ChargeID refuses, the email says so and quotes its
+  reason.
+- **Vehicle not detected** within the plug-in window → reported
+- **Out of service, no access, payment problems, charger in use, open session
+  on another charger** → reported with a plain explanation
 
 ## Configuration
 

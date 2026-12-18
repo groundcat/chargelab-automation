@@ -1,10 +1,18 @@
-"""Headless-browser automation of the ChargeID (EVStart) charging flow."""
+"""Start a ChargeID (EVStart) charging session.
 
+A headless browser handles the passwordless login (and keeps the login
+tokens fresh); charger state is then read and the session started through
+the same JSON API the charge.id web app uses. Everything reported to the
+user comes from what ChargeID returns — nothing is guessed about the car.
+"""
+
+import json
 import logging
 import os
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 
 from playwright.sync_api import sync_playwright
 
@@ -14,9 +22,12 @@ log = logging.getLogger("charger")
 
 BASE_URL = os.environ["CHARGEID_BASE_URL"].rstrip("/")
 CHARGER_ID = os.environ["CHARGEID_CHARGER_ID"]
+CHARGER_NAME = CHARGER_ID.upper()
 CHARGER_URL = f"{BASE_URL}/{CHARGER_ID}"
-LOGIN_URL = f"{BASE_URL}/login?charger={CHARGER_ID.upper()}"
+LOGIN_URL = f"{BASE_URL}/login?charger={CHARGER_NAME}"
 LOGIN_EMAIL = os.environ["CHARGEID_LOGIN_EMAIL"]
+API_URL = os.environ.get("CHARGEID_API_URL",
+                         "https://api.chargelab.io").rstrip("/")
 
 STATE_PATH = os.environ.get("BROWSER_STATE_PATH", "/data/browser_state.json")
 SCREENSHOT_PATH = os.path.join(os.path.dirname(STATE_PATH) or ".",
@@ -26,6 +37,13 @@ SCREENSHOT_PATH = os.path.join(os.path.dirname(STATE_PATH) or ".",
 MAX_ATTEMPTS = 2
 # The site gives 90 s to plug in; allow extra time for the charger to report.
 SESSION_START_TIMEOUT = 180
+# How long to wait for an old, non-charging session to close after stopping.
+OLD_SESSION_CLOSE_TIMEOUT = 90
+
+# Error codes used by the ChargeID web app.
+ERR_SESSION_PENDING = "ERR-CS-0008"
+ERR_PAYMENT = "ERR-BP-0022"
+FAILED_NO_VEHICLE = "FAILED_TO_RECEIVE_START_TRANSACTION_REQUEST"
 
 # Headless Chromium advertises itself as "HeadlessChrome/...", which sites
 # can flag as a bot. Present a regular Chrome UA instead.
@@ -35,9 +53,14 @@ USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 
 @dataclass
 class Result:
-    status: str          # "started", "already_active" or "already_complete"
-    summary: str         # one-line, human readable
-    session_url: str = ""
+    status: str              # "started" or "already_charging"
+    summary: str             # plain-language sentence(s) for the email
+    session_id: str = ""
+
+    @property
+    def session_url(self):
+        return f"{CHARGER_URL}?sessionId={self.session_id}" \
+            if self.session_id else ""
 
 
 class ChargeError(Exception):
@@ -54,21 +77,38 @@ class ChargeError(Exception):
         self.attempts = 1
 
 
-# Page states, recognised from the (English) text the site renders.
-_TEXT_STATES = [
-    ("login_required", ("You must be logged in", "Log in to start charging")),
-    ("idle", ("Time to move your vehicle", "Idle fees are in effect")),
-    ("plug_in", ("Ensure your vehicle is plugged in",)),
-    ("timed_out", ("Session timed out",)),
-    ("pending_elsewhere", ("A session is already pending",)),
-    ("start_failed", ("Unable to start session", "Session failed")),
-    ("payment_failed", ("Transaction failed",)),
-    ("session_complete", ("Session complete",)),
-    ("active_elsewhere", ("You have an active session",)),
-    ("needs_payment", ("Add a payment method to start charging",)),
-    ("no_access", ("Access required",)),
-    ("out_of_service", ("Charger out of service",)),
-]
+class ApiError(Exception):
+    def __init__(self, status, code, message):
+        super().__init__(f"HTTP {status} {code or ''} {message or ''}".strip())
+        self.status = status
+        self.code = code
+        self.message = message
+
+
+# ---------------------------------------------------------------- helpers
+
+def _parse_time(value):
+    try:
+        return datetime.fromisoformat(re.sub(r"\[.*\]$", "", value or ""))
+    except ValueError:
+        return None
+
+
+def _clock(value):
+    t = _parse_time(value)
+    return t.strftime("%-I:%M %p on %b %-d") if t else "an unknown time"
+
+
+def _energy(session):
+    return (session.get("runningTotals") or {}).get(
+        "consumedEnergyKilowattHours") or 0.0
+
+
+def _is_idle(session):
+    """Mirrors the web app: the session exists but is no longer charging
+    (a stop was requested, or the vehicle stopped drawing power)."""
+    return (session.get("stopInitiated") is True
+            or session.get("idleFeeStatus") in ("GRACE_PERIOD", "IMPOSED"))
 
 
 def _page_text(page):
@@ -85,45 +125,34 @@ def _visible(locator):
         return False
 
 
-def _classify(page):
-    """Return a short name for what the charger page currently shows."""
-    if "/login" in page.url:
-        return "login_required"
-    if _visible(page.get_by_role("button", name="Stop", exact=True)):
-        return "charging"
-    text = _page_text(page)
-    for state, markers in _TEXT_STATES:
-        if any(m in text for m in markers):
-            return state
-    if "Running total" in text:
-        return "charging"
-    start = page.get_by_role("button", name="Start session", exact=True)
-    if _visible(start):
-        return "ready" if start.first.is_enabled() else "start_disabled"
-    if "Select a port" in text:
-        return "select_port"
-    if "Out of order" in text:
-        return "out_of_service"
-    if _visible(page.get_by_role("link", name="Log in", exact=True)) or \
-            _visible(page.get_by_role("button", name="Log in", exact=True)):
-        return "login_required"
+# ---------------------------------------------------------------- browser
+
+def _access_token(context):
+    for c in context.cookies():
+        if c["name"].startswith("CognitoIdentityServiceProvider.") \
+                and c["name"].endswith(".accessToken"):
+            return c["value"]
     return None
 
 
-def _wait_for_state(page, timeout=30):
-    """Poll until the page shows a recognisable state (or time runs out)."""
-    deadline = time.time() + timeout
-    while True:
-        state = _classify(page)
-        if state or time.time() > deadline:
-            return state
-        page.wait_for_timeout(1000)
+def _needs_login(page):
+    if "/login" in page.url:
+        return True
+    if "You must be logged in" in _page_text(page):
+        return True
+    return _visible(page.get_by_role("link", name="Log in", exact=True)) or \
+        _visible(page.get_by_role("button", name="Log in", exact=True))
 
 
 def _open_charger(page):
+    """Load the charger page; this also lets the app refresh login tokens."""
     log.info("Opening %s", CHARGER_URL)
     page.goto(CHARGER_URL, wait_until="domcontentloaded", timeout=60000)
-    return _wait_for_state(page)
+    try:
+        page.wait_for_load_state("networkidle", timeout=15000)
+    except Exception:
+        pass
+    page.wait_for_timeout(2000)
 
 
 def _save_state(context):
@@ -152,10 +181,9 @@ def _login(page):
         code_box.first.wait_for(timeout=30000)
     except Exception:
         raise ChargeError(
-            "The ChargeID login page did not ask for a verification code "
-            "after the email address was entered.",
+            "The ChargeID login page did not ask for a verification code.",
             "This is usually a temporary glitch on the ChargeID site. "
-            "Trigger the webhook again in a few minutes.",
+            "Trigger again in a few minutes.",
             retryable=True, key="login_no_code_prompt")
 
     log.info("Verification code requested, polling inbox...")
@@ -165,9 +193,9 @@ def _login(page):
             "The login verification code email never arrived (waited 3 "
             "minutes).",
             "Check that the mailbox is receiving ChargeID emails and that "
-            "the IMAP settings in .env are correct.",
+            "the IMAP settings are correct.",
             retryable=True, key="login_code_missing")
-    log.info("Got verification code %s", code)
+    log.info("Got verification code")
 
     code_box.first.fill(code)
     # The form submits by itself once a full-length code is typed; press
@@ -186,163 +214,256 @@ def _login(page):
         if "Invalid one time password" in _page_text(page):
             raise ChargeError(
                 "ChargeID rejected the login verification code.",
-                "Trigger the webhook again to request a fresh code.",
+                "Trigger again to request a fresh code.",
                 retryable=True, key="login_code_rejected")
         raise ChargeError(
             "Sign-in did not finish after the verification code was entered.",
-            "Trigger the webhook again; if it keeps happening, the ChargeID "
-            "login page may have changed.",
+            "Trigger again; if it keeps happening, the ChargeID login page "
+            "may have changed.",
             retryable=True, key="login_incomplete")
     page.wait_for_timeout(2000)
     log.info("Login successful")
 
 
-def _wait_for_session(page):
-    """After Start (or with a pending start), wait until charging begins."""
-    log.info("Waiting for the charger to recognise the vehicle...")
-    deadline = time.time() + SESSION_START_TIMEOUT
-    while time.time() < deadline:
-        state = _classify(page)
-        if state == "charging":
-            log.info("Session started: %s", page.url)
-            return Result("started", "Charging session started.", page.url)
-        if state == "idle":
-            # Session started, but the car isn't drawing power (likely full).
-            return Result("already_complete",
-                          "A session started, but the vehicle is not drawing "
-                          "power — it is probably already fully charged.",
-                          page.url)
-        if state in ("timed_out", "start_failed", "payment_failed",
-                     "pending_elsewhere", "out_of_service", "session_complete"):
-            raise _state_error(state)
-        page.wait_for_timeout(3000)
-    raise ChargeError(
-        f"Charging did not begin within {SESSION_START_TIMEOUT // 60} minutes "
-        "of pressing Start.",
-        "Make sure the connector is pushed in all the way, then trigger "
-        "the webhook again.",
-        key="start_timeout")
+# ---------------------------------------------------------------- API
+
+class _Api:
+    def __init__(self, context):
+        self.context = context
+
+    def call(self, method, path, body=None):
+        token = _access_token(self.context)
+        if not token:
+            raise ApiError(401, None, "not logged in")
+        resp = self.context.request.fetch(
+            API_URL + path, method=method, timeout=30000,
+            headers={"Authorization": f"Bearer {token}",
+                     "Accept": "application/json",
+                     "Content-Type": "application/json"},
+            data=json.dumps(body) if body is not None else None)
+        try:
+            data = resp.json()
+        except Exception:
+            data = None
+        if not resp.ok:
+            data = data if isinstance(data, dict) else {}
+            raise ApiError(resp.status,
+                           data.get("code") or data.get("errorCode"),
+                           data.get("message"))
+        return data
+
+    def charger(self):
+        data = self.call(
+            "GET", f"/core/v1/chargers?filter_eq[name]={CHARGER_NAME}"
+                   "&role=DRIVER")
+        for entity in data.get("entities") or []:
+            if entity.get("name", "").upper() == CHARGER_NAME:
+                return entity
+        raise ChargeError(
+            f"ChargeID has no charger named {CHARGER_NAME} for this account.",
+            "Check CHARGEID_CHARGER_ID in the configuration.",
+            key="charger_not_found")
+
+    def open_sessions(self):
+        data = self.call(
+            "GET", "/core/v1/sessions?filter_eq[status]=CHARGING&role=DRIVER")
+        return data.get("entities") or []
+
+    def session(self, session_id):
+        return self.call("GET", f"/core/v1/sessions/{session_id}?role=DRIVER")
+
+    def start(self, charger_id, port_id):
+        return self.call("POST", "/core/v1/sessions?role=DRIVER",
+                         {"chargerId": charger_id, "portId": port_id})
+
+    def stop(self, session_id):
+        self.call("POST", f"/core/v1/sessions/{session_id}/stop?role=DRIVER")
 
 
-def _state_error(state):
-    messages = {
-        "timed_out": (
-            "The charger did not detect the vehicle within the 90-second "
-            "plug-in window.",
-            "Make sure the connector is pushed in all the way, then trigger "
-            "the webhook again."),
-        "start_failed": (
-            "ChargeID reported that it was unable to start a session on "
-            "this charger.",
-            "This is often temporary. Try again in a few minutes; if it "
-            "persists, the charger may need a reset by the site host."),
-        "pending_elsewhere": (
-            "ChargeID says a session start is already pending.",
-            "Wait about 2 minutes and trigger the webhook again."),
-        "payment_failed": (
-            "ChargeID could not authorise the payment method on the account.",
-            "Check the payment method in the ChargeID account."),
-        "needs_payment": (
-            "The ChargeID account has no payment method, so charging cannot "
-            "start.",
-            "Add a payment method at charge.id, then trigger again."),
-        "no_access": (
-            "This ChargeID account does not have access to the charger.",
-            "Contact the site host to restore access."),
-        "out_of_service": (
-            "The charger is reported as out of service.",
-            "Nothing to do on your side until the site host fixes it."),
-        "active_elsewhere": (
-            "The account already has an active session on a different "
+# ---------------------------------------------------------------- flow
+
+def _start_refused(err, old_session):
+    """Turn a rejected start request into a plain explanation."""
+    said = f' ChargeID said: "{err.message}"' if err.message else ""
+    if err.code == ERR_SESSION_PENDING:
+        return ChargeError(
+            "ChargeID says a session start is already pending on this "
             "charger.",
-            "End that session first, then trigger again."),
-        "start_disabled": (
-            "The charger is not available to start a session right now (it "
-            "may be in use by someone else or offline).",
-            "Check the charger, then trigger again."),
-        "select_port": (
-            "The charger asks for a port to be selected, but no port is "
-            "available.",
-            "Check the charger, then trigger again."),
-        "session_complete": (
-            "The session ended right after it was started.",
-            "Check the vehicle and connector, then trigger again."),
-        "login_required": (
-            "ChargeID still asked for a login after signing in.",
-            "Trigger the webhook again; if it repeats, the login flow on "
-            "the site may have changed."),
-    }
-    if state in messages:
-        reason, advice = messages[state]
-        retryable = state in ("start_failed", "login_required")
-        return ChargeError(reason, advice, retryable=retryable, key=state)
+            "Wait about 2 minutes and trigger again.",
+            key="start_pending")
+    if err.code == ERR_PAYMENT:
+        return ChargeError(
+            "ChargeID could not authorise the account's payment method."
+            + said,
+            "Check the payment method in the ChargeID account.",
+            key="payment_failed")
+    if old_session:
+        return ChargeError(
+            "ChargeID refused to start a new session because the previous "
+            f"one (started {_clock(old_session.get('createTime'))}) is still "
+            "open on the charger, even though it is no longer charging."
+            + said,
+            "Unplug the connector and plug it back in, then trigger again.",
+            key=f"start_refused_old_session:{err.code}")
     return ChargeError(
-        "The charger page did not show anything recognisable (it may not "
-        "have loaded, or the ChargeID site changed).",
-        "Trigger the webhook again. If it keeps happening, the automation "
-        "needs updating — see the attached screenshot.",
-        retryable=True, key="unrecognised_page")
+        "ChargeID refused to start a session." + said,
+        "Try again in a few minutes.",
+        retryable=err.status >= 500, key=f"start_refused:{err.code}")
+
+
+def _close_old_session(api, session):
+    """Stop a session that is no longer charging so a new one can start."""
+    sid = session["sessionId"]
+    if not session.get("stopInitiated"):
+        log.info("Stopping non-charging session %s", sid)
+        try:
+            api.stop(sid)
+        except ApiError as err:
+            log.warning("Stopping old session failed: %s", err)
+    deadline = time.time() + OLD_SESSION_CLOSE_TIMEOUT
+    while time.time() < deadline:
+        try:
+            current = api.session(sid)
+        except ApiError:
+            return
+        if (current or {}).get("status", "").upper() != "CHARGING":
+            log.info("Old session %s closed", sid)
+            return
+        time.sleep(5)
+    log.info("Old session %s is still open; trying to start anyway", sid)
+
+
+def _wait_for_session(api, session_id):
+    log.info("Waiting for the charger to accept session %s...", session_id)
+    deadline = time.time() + SESSION_START_TIMEOUT
+    session = {}
+    while time.time() < deadline:
+        time.sleep(5)
+        try:
+            session = api.session(session_id) or {}
+        except ApiError as err:
+            log.warning("Polling session failed: %s", err)
+            continue
+        status = (session.get("status") or "").upper()
+        if status == "CHARGING":
+            log.info("Session %s is charging", session_id)
+            return Result(
+                "started",
+                "ChargeID confirmed the new charging session is running.",
+                session_id)
+        if status == "FAILED":
+            if session.get("failureCode") == FAILED_NO_VEHICLE:
+                raise ChargeError(
+                    "The charger could not connect to the vehicle within the "
+                    "90-second plug-in window, so the session was cancelled.",
+                    "Make sure the connector is pushed in all the way, then "
+                    "trigger again.",
+                    key="no_vehicle")
+            raise ChargeError(
+                "ChargeID reported that the session failed to start"
+                + (f" ({session['failureCode']})."
+                   if session.get("failureCode") else "."),
+                "Try again in a few minutes.",
+                key=f"session_failed:{session.get('failureCode')}")
+        if status == "SUCCESSFUL":
+            raise ChargeError(
+                "The new session ended right after it started.",
+                "Check that the connector is seated properly, then trigger "
+                "again.",
+                key="ended_immediately")
+    raise ChargeError(
+        f"The charger did not confirm the session within "
+        f"{SESSION_START_TIMEOUT // 60} minutes (last status: "
+        f"{session.get('status') or 'unknown'}).",
+        "Check the charger, then trigger again.",
+        key="start_unconfirmed")
 
 
 def _run(page, context):
-    state = _open_charger(page)
-
-    if state == "login_required":
+    _open_charger(page)
+    if _needs_login(page) or not _access_token(context):
         log.info("Not logged in, performing email-code login")
         _login(page)
-        state = _open_charger(page)
-        if state == "login_required":
-            raise _state_error(state)
+        _open_charger(page)
     else:
         log.info("Reusing saved login session")
+
+    api = _Api(context)
+    try:
+        charger = api.charger()
+    except ApiError as err:
+        if err.status not in (401, 403):
+            raise
+        log.info("Saved login rejected by the API, logging in again")
+        _login(page)
+        _open_charger(page)
+        charger = api.charger()
     # Save state on every run: Cognito refreshes tokens silently, and
     # persisting the refreshed ones keeps the saved session valid.
     _save_state(context)
 
-    # Leftover screens from a previous session: go back to the charger view.
-    if state in ("session_complete", "timed_out", "start_failed",
-                 "payment_failed"):
-        log.info("Clearing leftover '%s' screen", state)
-        for name in ("Back to charger", "Start over"):
-            btn = page.get_by_role("button", name=name).or_(
-                page.get_by_role("link", name=name))
-            if _visible(btn):
-                btn.first.click()
-                page.wait_for_timeout(2000)
-                break
-        else:
-            page.goto(CHARGER_URL, wait_until="domcontentloaded",
-                      timeout=60000)
-        state = _wait_for_state(page)
+    if charger.get("userHasAccess") is False:
+        raise ChargeError(
+            "This ChargeID account does not have access to the charger.",
+            "Contact the site host to restore access.", key="no_access")
+    if charger.get("maintenanceFlag"):
+        raise ChargeError(
+            "ChargeID lists the charger as out of service.",
+            "Nothing can be started until the site host fixes it.",
+            key="out_of_service")
 
-    if state == "charging":
-        log.info("A charging session is already active")
-        return Result("already_active",
-                      "A charging session is already active — nothing new "
-                      "was started.", page.url)
-    if state == "idle":
-        log.info("Charging already completed for the plugged-in vehicle")
-        return Result("already_complete",
-                      "Charging is already complete — the vehicle is fully "
-                      "charged and still plugged in. No new session was "
-                      "started.", page.url)
-    if state == "plug_in":
-        log.info("A session start is already pending")
-        return _wait_for_session(page)
+    charger_id = charger["chargerId"]
+    sessions = api.open_sessions()
+    here = [s for s in sessions if s.get("chargerId") == charger_id]
+    elsewhere = [s for s in sessions if s.get("chargerId") != charger_id]
 
-    if state == "select_port":
-        port = page.locator("button[aria-pressed]:not([disabled])")
-        if port.count():
-            port.first.click()
-            page.wait_for_timeout(1000)
-            state = _classify(page)
+    running = [s for s in here if not _is_idle(s)]
+    if running:
+        s = running[0]
+        log.info("Session %s is already charging", s["sessionId"])
+        return Result(
+            "already_charging",
+            "ChargeID shows a session already charging on this charger "
+            f"(started {_clock(s.get('createTime'))}, "
+            f"{_energy(s):.2f} kWh delivered so far), so no new session "
+            "was needed.",
+            s["sessionId"])
+    if elsewhere and not here:
+        raise ChargeError(
+            "The account already has an open session on a different charger, "
+            "and ChargeID allows only one at a time.",
+            "End that session in the ChargeID app, then trigger again.",
+            key="active_elsewhere")
 
-    if state != "ready":
-        raise _state_error(state)
+    old = here[0] if here else None
+    if old:
+        log.info("Session %s is open but not charging; replacing it",
+                 old["sessionId"])
+        _close_old_session(api, old)
 
-    page.get_by_role("button", name="Start session", exact=True).click()
-    log.info("Clicked Start session")
-    return _wait_for_session(page)
+    ports = charger.get("ports") or []
+    if not ports:
+        raise ChargeError("ChargeID lists no ports for this charger.",
+                          "Check the charger in the ChargeID app.",
+                          key="no_ports")
+    port = next((p for p in ports
+                 if (p.get("status") or "").lower() == "available"), None)
+    if port is None and not old:
+        statuses = ", ".join(sorted({p.get("status") or "unknown"
+                                     for p in ports}))
+        raise ChargeError(
+            f"The charger is not available (ChargeID status: {statuses}). "
+            "It may be in use by another driver or offline.",
+            "Check the charger, then trigger again.",
+            key=f"unavailable:{statuses}")
+    port = port or ports[0]
+
+    log.info("Starting session on %s port %s", CHARGER_NAME, port["portId"])
+    try:
+        started = api.start(charger_id, port["portId"])
+    except ApiError as err:
+        raise _start_refused(err, old) from err
+    return _wait_for_session(api, started["sessionId"])
 
 
 def _short(exc):
@@ -365,13 +486,21 @@ def _attempt(use_saved_state):
             except Exception as exc:
                 if isinstance(exc, ChargeError):
                     err = exc
+                elif isinstance(exc, ApiError):
+                    log.error("ChargeID API error: %s", exc)
+                    err = ChargeError(
+                        "ChargeID returned an error while checking the "
+                        "charger" + (f': "{exc.message}"' if exc.message
+                                     else f" (HTTP {exc.status})."),
+                        "Trigger again in a few minutes.",
+                        retryable=True, key=f"api:{exc.status}:{exc.code}")
                 else:
                     log.exception("Unexpected error during charging flow")
                     err = ChargeError(
-                        "The automation hit an unexpected error while using "
-                        f"the ChargeID site ({_short(exc)}).",
-                        "Trigger the webhook again. If it keeps happening, "
-                        "check the server logs and the attached screenshot.",
+                        "The automation hit an unexpected error "
+                        f"({_short(exc)}).",
+                        "Trigger again. If it keeps happening, check the "
+                        "server logs.",
                         retryable=True, key=f"unexpected:{type(exc).__name__}")
                 try:
                     page.screenshot(path=SCREENSHOT_PATH, full_page=True)
@@ -402,7 +531,5 @@ def start_charging_session():
                 raise
             log.warning("Attempt %d failed (%s); retrying with a fresh login",
                         attempt, err.reason)
-            # A stale or corrupted saved session is a common cause of
-            # trouble, so the retry starts from a clean login.
             use_saved_state = False
             time.sleep(10)

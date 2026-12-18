@@ -79,9 +79,15 @@ def _fmt(ts):
     return datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H:%M %Z")
 
 
-def _should_email(state, key, is_failure):
+def _should_email(state, key, is_failure, session_id):
     """Decide whether this outcome is worth an email; returns (bool, why)."""
     now = time.time()
+    if session_id:
+        # Session outcomes are deduplicated per session: a new session is
+        # always news, the same session is never reported twice.
+        if session_id in state.get("emailed_sessions", {}):
+            return False, "this charging session was already reported"
+        return True, ""
     last_success = state.get("last_success", 0)
     if is_failure and now - last_success < SUPPRESS_AFTER_SUCCESS_HOURS * 3600:
         return False, (f"a session already started successfully at "
@@ -93,16 +99,25 @@ def _should_email(state, key, is_failure):
     return True, ""
 
 
-def _notify(key, subject, body, is_failure=False, attachment=None):
+def _notify(key, subject, body, is_failure=False, attachment=None,
+            session_id=None):
     with _notify_lock:
         state = _load_notify_state()
-        send, why = _should_email(state, key, is_failure)
+        send, why = _should_email(state, key, is_failure, session_id)
         if not send:
             log.info("Email suppressed (%s): %s", why, subject)
             return
         if emailer.send_result(subject, body, attachment=attachment):
+            now = time.time()
             state["last_email_key"] = key
-            state["last_email_at"] = time.time()
+            state["last_email_at"] = now
+            if session_id:
+                # Each session is reported once; forget entries after a week.
+                sessions = {sid: ts for sid, ts in
+                            state.get("emailed_sessions", {}).items()
+                            if now - ts < 7 * 86400}
+                sessions[session_id] = now
+                state["emailed_sessions"] = sessions
             _save_notify_state(state)
 
 
@@ -121,18 +136,17 @@ def _run_flow():
         if result.status == "started":
             _record_success()
         subjects = {
-            "started": "Charging started",
-            "already_active": "Already charging",
-            "already_complete": "Vehicle already fully charged",
+            "started": "Charging session started",
+            "already_charging": "Charging session already running",
         }
         lines = [result.summary, "",
-                 f"Charger: {charger.CHARGER_ID.upper()}",
+                 f"Charger: {charger.CHARGER_NAME}",
                  f"Requested: {started}",
                  f"Finished: {_now()}"]
         if result.session_url:
             lines.append(f"Session: {result.session_url}")
         _notify(result.status, f"[ChargeID] {subjects[result.status]}",
-                "\n".join(lines))
+                "\n".join(lines), session_id=result.session_id)
     except Exception as exc:
         # A failed run should not hold the cooldown — allow immediate retry.
         global _last_trigger
@@ -151,7 +165,7 @@ def _run_flow():
         if err.advice:
             lines.append(f"What to do: {err.advice}")
         lines += ["",
-                  f"Charger: {charger.CHARGER_ID.upper()}",
+                  f"Charger: {charger.CHARGER_NAME}",
                   f"Requested: {started}",
                   f"Failed: {_now()}"]
         if err.attempts > 1:
